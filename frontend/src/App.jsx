@@ -1,199 +1,103 @@
-import { useState, useEffect } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import Sidebar from './components/Sidebar';
 import ChatInterface from './components/ChatInterface';
 import { api } from './api';
 import './App.css';
 
+const selectedFromUrl = () => /^#chat\/([a-f0-9-]{36})$/i.exec(window.location.hash)?.[1] || null;
+
 function App() {
   const [conversations, setConversations] = useState([]);
-  const [currentConversationId, setCurrentConversationId] = useState(null);
-  const [currentConversation, setCurrentConversation] = useState(null);
-  const [isLoading, setIsLoading] = useState(false);
+  const [selected, setSelected] = useState(selectedFromUrl);
+  const [chats, setChats] = useState({});
+  const [busy, setBusy] = useState({});
+  const [errors, setErrors] = useState({});
+  const runs = useRef(new Set());
+  const versions = useRef(new Map());
 
-  // Load conversations on mount
-  useEffect(() => {
-    loadConversations();
+  const loadList = useCallback(async () => {
+    try {
+      setConversations(await api.listConversations());
+    } catch (e) {
+      console.error('Failed to load conversations:', e);
+    }
   }, []);
+  useEffect(() => { loadList(); }, [loadList]);
 
-  // Load conversation details when selected
   useEffect(() => {
-    if (currentConversationId) {
-      loadConversation(currentConversationId);
-    }
-  }, [currentConversationId]);
+    if (!selected || runs.current.has(selected)) return;
+    let cancelled = false;
+    const version = versions.current.get(selected);
+    api.getConversation(selected).then(chat => {
+      if (!cancelled && version === versions.current.get(selected)) {
+        setChats(prev => ({ ...prev, [selected]: chat }));
+      }
+    }).catch(e => {
+      if (!cancelled) setErrors(prev => ({ ...prev, [selected]: e.message }));
+    });
+    return () => { cancelled = true; };
+  }, [selected]);
 
-  const loadConversations = async () => {
-    try {
-      const convs = await api.listConversations();
-      setConversations(convs);
-    } catch (error) {
-      console.error('Failed to load conversations:', error);
-    }
+  const select = (id) => {
+    window.history.replaceState(null, '', '#chat/' + id);
+    setSelected(id);
   };
 
-  const loadConversation = async (id) => {
+  const create = async () => {
     try {
-      const conv = await api.getConversation(id);
-      setCurrentConversation(conv);
-    } catch (error) {
-      console.error('Failed to load conversation:', error);
-    }
-  };
-
-  const handleNewConversation = async () => {
-    try {
-      const newConv = await api.createConversation();
-      setConversations([
-        { id: newConv.id, created_at: newConv.created_at, message_count: 0 },
-        ...conversations,
-      ]);
-      setCurrentConversationId(newConv.id);
-    } catch (error) {
-      console.error('Failed to create conversation:', error);
+      const chat = await api.createConversation();
+      setChats(prev => ({ ...prev, [chat.id]: chat }));
+      setConversations(prev => [{ ...chat, message_count: 0 }, ...prev]);
+      select(chat.id);
+    } catch (e) {
+      setErrors(prev => ({ ...prev, [selected]: e.message }));
     }
   };
 
-  const handleSelectConversation = (id) => {
-    setCurrentConversationId(id);
-  };
-
-  const handleSendMessage = async (content) => {
-    if (!currentConversationId) return;
-
-    setIsLoading(true);
+  const send = async (content) => {
+    const id = selected;
+    if (!chats[id] || runs.current.has(id)) return;
+    runs.current.add(id);
+    versions.current.set(id, (versions.current.get(id) || 0) + 1);
+    setBusy(prev => ({ ...prev, [id]: true }));
+    setErrors(prev => ({ ...prev, [id]: '' }));
+    const update = (fn) => setChats(prev => ({ ...prev, [id]: fn(prev[id]) }));
+    update(chat => ({ ...chat, messages: [...chat.messages, { role: 'user', content },
+      { role: 'assistant', loading: {}, stage1: null, stage2: null, stage3: null }] }));
     try {
-      // Optimistically add user message to UI
-      const userMessage = { role: 'user', content };
-      setCurrentConversation((prev) => ({
-        ...prev,
-        messages: [...prev.messages, userMessage],
-      }));
-
-      // Create a partial assistant message that will be updated progressively
-      const assistantMessage = {
-        role: 'assistant',
-        stage1: null,
-        stage2: null,
-        stage3: null,
-        metadata: null,
-        loading: {
-          stage1: false,
-          stage2: false,
-          stage3: false,
-        },
-      };
-
-      // Add the partial assistant message
-      setCurrentConversation((prev) => ({
-        ...prev,
-        messages: [...prev.messages, assistantMessage],
-      }));
-
-      // Send message with streaming
-      await api.sendMessageStream(currentConversationId, content, (eventType, event) => {
-        switch (eventType) {
-          case 'stage1_start':
-            setCurrentConversation((prev) => {
-              const messages = [...prev.messages];
-              const lastMsg = messages[messages.length - 1];
-              lastMsg.loading.stage1 = true;
-              return { ...prev, messages };
-            });
-            break;
-
-          case 'stage1_complete':
-            setCurrentConversation((prev) => {
-              const messages = [...prev.messages];
-              const lastMsg = messages[messages.length - 1];
-              lastMsg.stage1 = event.data;
-              lastMsg.loading.stage1 = false;
-              return { ...prev, messages };
-            });
-            break;
-
-          case 'stage2_start':
-            setCurrentConversation((prev) => {
-              const messages = [...prev.messages];
-              const lastMsg = messages[messages.length - 1];
-              lastMsg.loading.stage2 = true;
-              return { ...prev, messages };
-            });
-            break;
-
-          case 'stage2_complete':
-            setCurrentConversation((prev) => {
-              const messages = [...prev.messages];
-              const lastMsg = messages[messages.length - 1];
-              lastMsg.stage2 = event.data;
-              lastMsg.metadata = event.metadata;
-              lastMsg.loading.stage2 = false;
-              return { ...prev, messages };
-            });
-            break;
-
-          case 'stage3_start':
-            setCurrentConversation((prev) => {
-              const messages = [...prev.messages];
-              const lastMsg = messages[messages.length - 1];
-              lastMsg.loading.stage3 = true;
-              return { ...prev, messages };
-            });
-            break;
-
-          case 'stage3_complete':
-            setCurrentConversation((prev) => {
-              const messages = [...prev.messages];
-              const lastMsg = messages[messages.length - 1];
-              lastMsg.stage3 = event.data;
-              lastMsg.loading.stage3 = false;
-              return { ...prev, messages };
-            });
-            break;
-
-          case 'title_complete':
-            // Reload conversations to get updated title
-            loadConversations();
-            break;
-
-          case 'complete':
-            // Stream complete, reload conversations list
-            loadConversations();
-            setIsLoading(false);
-            break;
-
-          case 'error':
-            console.error('Stream error:', event.message);
-            setIsLoading(false);
-            break;
-
-          default:
-            console.log('Unknown event type:', eventType);
-        }
+      await api.sendMessageStream(id, content, (type, event) => {
+        const match = /^(stage[123])_(start|complete)$/.exec(type);
+        if (!match) return;
+        const [, stage, action] = match;
+        update(chat => {
+          const last = chat.messages.at(-1);
+          const next = { ...last, loading: { ...last.loading, [stage]: action === 'start' } };
+          if (action === 'complete') next[stage] = event.data;
+          if (event.metadata) next.metadata = event.metadata;
+          return { ...chat, messages: [...chat.messages.slice(0, -1), next] };
+        });
       });
-    } catch (error) {
-      console.error('Failed to send message:', error);
-      // Remove optimistic messages on error
-      setCurrentConversation((prev) => ({
-        ...prev,
-        messages: prev.messages.slice(0, -2),
-      }));
-      setIsLoading(false);
+    } catch (e) {
+      setErrors(prev => ({ ...prev, [id]: e.message }));
+    } finally {
+      try {
+        const saved = await api.getConversation(id);
+        setChats(prev => ({ ...prev, [id]: saved }));
+      } catch (e) {
+        setErrors(prev => ({ ...prev, [id]: e.message }));
+      }
+      runs.current.delete(id);
+      setBusy(prev => ({ ...prev, [id]: false }));
+      loadList();
     }
   };
 
   return (
     <div className="app">
-      <Sidebar
-        conversations={conversations}
-        currentConversationId={currentConversationId}
-        onSelectConversation={handleSelectConversation}
-        onNewConversation={handleNewConversation}
-      />
-      <ChatInterface
-        conversation={currentConversation}
-        onSendMessage={handleSendMessage}
-        isLoading={isLoading}
-      />
+      <Sidebar conversations={conversations} currentConversationId={selected}
+        onSelectConversation={select} onNewConversation={create} />
+      <ChatInterface key={selected} conversation={chats[selected]} onSendMessage={send}
+        isLoading={!!busy[selected]} error={errors[selected]} />
     </div>
   );
 }

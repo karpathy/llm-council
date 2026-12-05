@@ -24,3 +24,6 @@ OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions"
 
 # Data directory for conversation storage
 DATA_DIR = "data/conversations"
+
+# Character budget for previous messages sent with a follow-up.
+HISTORY_CHARS = max(0, int(os.getenv("COUNCIL_HISTORY_CHARS", "24000")))

@@ -8,9 +8,10 @@ from typing import List, Dict, Any
 import uuid
 import json
 import asyncio
+from contextlib import aclosing
 
-from . import storage
-from .council import run_full_council, generate_conversation_title, stage1_collect_responses, stage2_collect_rankings, stage3_synthesize_final, calculate_aggregate_rankings
+from . import memory, storage
+from .council import generate_conversation_title, stage1_collect_responses, stage2_collect_rankings, stage3_synthesize_final, calculate_aggregate_rankings
 
 app = FastAPI(title="LLM Council API")
 
@@ -79,119 +80,104 @@ async def get_conversation(conversation_id: str):
     return conversation
 
 
-@app.post("/api/conversations/{conversation_id}/message")
-async def send_message(conversation_id: str, request: SendMessageRequest):
-    """
-    Send a message and run the 3-stage council process.
-    Returns the complete response with all stages.
-    """
-    # Check if conversation exists
+_active_chats: set[str] = set()
+
+
+def _prepare_local(conversation_id, question):
     conversation = storage.get_conversation(conversation_id)
     if conversation is None:
-        raise HTTPException(status_code=404, detail="Conversation not found")
+        raise HTTPException(404, "Conversation not found")
+    if not question.strip():
+        raise HTTPException(400, "A non-empty user message is required.")
+    try:
+        history = memory.conversation_history(conversation["messages"], question)
+    except ValueError as exc:
+        raise HTTPException(413, str(exc)) from exc
+    return len(conversation["messages"]), history
 
-    # Check if this is the first message
-    is_first_message = len(conversation["messages"]) == 0
 
-    # Add user message
-    storage.add_user_message(conversation_id, request.content)
+async def _local_events(conversation_id, question, count, history):
+    if conversation_id in _active_chats:
+        raise HTTPException(409, "A reply is already in progress in this conversation.")
+    _active_chats.add(conversation_id)
+    title_task = None
+    try:
+        try:
+            storage.begin_exchange(conversation_id, count, question)
+        except storage.ConversationChanged as exc:
+            raise HTTPException(409, str(exc)) from exc
+        if not count:
+            title_task = asyncio.create_task(generate_conversation_title(question))
+        yield {"type": "stage1_start"}
+        members = await stage1_collect_responses(question, history=history)
+        yield {"type": "stage1_complete", "data": members}
+        reviews, labels = [], {}
+        if members:
+            yield {"type": "stage2_start"}
+            reviews, labels = await stage2_collect_rankings(question, members, history=history)
+        metadata = {"label_to_model": labels, "aggregate_rankings": calculate_aggregate_rankings(reviews, labels)}
+        yield {"type": "stage2_complete", "data": reviews, "metadata": metadata}
+        if members:
+            yield {"type": "stage3_start"}
+            chair = await stage3_synthesize_final(
+                question, members, reviews, history=history, label_to_model=labels
+            )
+        else:
+            chair = {"model": "error", "response": "All models failed to respond. Please try again."}
 
-    # If this is the first message, generate a title
-    if is_first_message:
-        title = await generate_conversation_title(request.content)
-        storage.update_conversation_title(conversation_id, title)
+        title = None
+        if title_task:
+            try:
+                title = await title_task
+            except Exception:
+                pass  # A title is optional; keep the completed conversation.
+        answer = {"stage1": members, "stage2": reviews, "stage3": chair, "metadata": metadata}
+        try:
+            storage.finish_exchange(conversation_id, count, answer, title)
+        except storage.ConversationChanged as exc:
+            raise HTTPException(409, str(exc)) from exc
+        yield {"type": "stage3_complete", "data": chair}
+        if title:
+            yield {"type": "title_complete", "data": {"title": title}}
+        yield {"type": "complete"}
+    finally:
+        _active_chats.discard(conversation_id)
+        if title_task is not None:
+            title_task.cancel()
+            await asyncio.gather(title_task, return_exceptions=True)
 
-    # Run the 3-stage council process
-    stage1_results, stage2_results, stage3_result, metadata = await run_full_council(
-        request.content
-    )
 
-    # Add assistant message with all stages
-    storage.add_assistant_message(
-        conversation_id,
-        stage1_results,
-        stage2_results,
-        stage3_result
-    )
-
-    # Return the complete response with metadata
-    return {
-        "stage1": stage1_results,
-        "stage2": stage2_results,
-        "stage3": stage3_result,
-        "metadata": metadata
-    }
+@app.post("/api/conversations/{conversation_id}/message")
+async def send_message(conversation_id: str, request: SendMessageRequest):
+    question = request.content
+    count, history = await asyncio.to_thread(_prepare_local, conversation_id, question)
+    result = {}
+    async with aclosing(_local_events(conversation_id, question, count, history)) as events:
+        async for event in events:
+            if event["type"] in {"stage1_complete", "stage2_complete", "stage3_complete"}:
+                result[event["type"].split("_")[0]] = event["data"]
+            if "metadata" in event:
+                result["metadata"] = event["metadata"]
+    return result
 
 
 @app.post("/api/conversations/{conversation_id}/message/stream")
 async def send_message_stream(conversation_id: str, request: SendMessageRequest):
-    """
-    Send a message and stream the 3-stage council process.
-    Returns Server-Sent Events as each stage completes.
-    """
-    # Check if conversation exists
-    conversation = storage.get_conversation(conversation_id)
-    if conversation is None:
-        raise HTTPException(status_code=404, detail="Conversation not found")
+    question = request.content
+    count, history = await asyncio.to_thread(_prepare_local, conversation_id, question)
+    if conversation_id in _active_chats:
+        raise HTTPException(409, "A reply is already in progress in this conversation.")
 
-    # Check if this is the first message
-    is_first_message = len(conversation["messages"]) == 0
+    async def stream():
+        async with aclosing(_local_events(conversation_id, question, count, history)) as events:
+            try:
+                async for event in events:
+                    yield f"data: {json.dumps(event)}\n\n"
+            except Exception as exc:
+                message = exc.detail if isinstance(exc, HTTPException) else "Unable to complete the council run."
+                yield f"data: {json.dumps({'type': 'error', 'message': message})}\n\n"
 
-    async def event_generator():
-        try:
-            # Add user message
-            storage.add_user_message(conversation_id, request.content)
-
-            # Start title generation in parallel (don't await yet)
-            title_task = None
-            if is_first_message:
-                title_task = asyncio.create_task(generate_conversation_title(request.content))
-
-            # Stage 1: Collect responses
-            yield f"data: {json.dumps({'type': 'stage1_start'})}\n\n"
-            stage1_results = await stage1_collect_responses(request.content)
-            yield f"data: {json.dumps({'type': 'stage1_complete', 'data': stage1_results})}\n\n"
-
-            # Stage 2: Collect rankings
-            yield f"data: {json.dumps({'type': 'stage2_start'})}\n\n"
-            stage2_results, label_to_model = await stage2_collect_rankings(request.content, stage1_results)
-            aggregate_rankings = calculate_aggregate_rankings(stage2_results, label_to_model)
-            yield f"data: {json.dumps({'type': 'stage2_complete', 'data': stage2_results, 'metadata': {'label_to_model': label_to_model, 'aggregate_rankings': aggregate_rankings}})}\n\n"
-
-            # Stage 3: Synthesize final answer
-            yield f"data: {json.dumps({'type': 'stage3_start'})}\n\n"
-            stage3_result = await stage3_synthesize_final(request.content, stage1_results, stage2_results)
-            yield f"data: {json.dumps({'type': 'stage3_complete', 'data': stage3_result})}\n\n"
-
-            # Wait for title generation if it was started
-            if title_task:
-                title = await title_task
-                storage.update_conversation_title(conversation_id, title)
-                yield f"data: {json.dumps({'type': 'title_complete', 'data': {'title': title}})}\n\n"
-
-            # Save complete assistant message
-            storage.add_assistant_message(
-                conversation_id,
-                stage1_results,
-                stage2_results,
-                stage3_result
-            )
-
-            # Send completion event
-            yield f"data: {json.dumps({'type': 'complete'})}\n\n"
-
-        except Exception as e:
-            # Send error event
-            yield f"data: {json.dumps({'type': 'error', 'message': str(e)})}\n\n"
-
-    return StreamingResponse(
-        event_generator(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-        }
-    )
+    return StreamingResponse(stream(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
 
 
 if __name__ == "__main__":
