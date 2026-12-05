@@ -79,6 +79,22 @@ npm run dev
 
 Then open http://localhost:5173 in your browser.
 
+### Continuing a conversation
+
+Ask a follow-up in the same chat, even after reloading the page. For example, after
+asking the council to compare two proposals, try "Which member disagreed with the
+second proposal, and why?" The members, reviewers, and chairman all receive the
+previous questions, individual answers, reviews, and chairman's replies from
+that chat. Starting a new conversation starts with an empty history.
+
+Short histories are sent in full. For long chats, the council picks attributed
+excerpts from recent turns, earlier user constraints, and passages related to
+the follow-up. A detail can be omitted; you can still read the full text in the
+chat. Set `COUNCIL_HISTORY_CHARS` in `.env` to change the default 24,000-character
+history budget (or set it to `0` to send no history). This is a character limit,
+not a model-specific token limit. The current question is never shortened.
+This uses the existing local JSON files and requires no extra model calls or services.
+
 ## Tech Stack
 
 - **Backend:** FastAPI (Python 3.10+), async httpx, OpenRouter API

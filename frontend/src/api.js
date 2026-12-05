@@ -91,25 +91,26 @@ export const api = {
 
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
-
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-
-      const chunk = decoder.decode(value);
-      const lines = chunk.split('\n');
-
-      for (const line of lines) {
-        if (line.startsWith('data: ')) {
-          const data = line.slice(6);
-          try {
-            const event = JSON.parse(data);
-            onEvent(event.type, event);
-          } catch (e) {
-            console.error('Failed to parse SSE event:', e);
-          }
+    let buffer = '';
+    let complete = false;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = done ? '' : lines.pop();
+        for (const line of lines) {
+          if (!line.startsWith('data:')) continue;
+          const event = JSON.parse(line.slice(5));
+          if (event.type === 'error') throw new Error(event.message);
+          onEvent(event.type, event);
+          if (event.type === 'complete') complete = true;
         }
+        if (done) break;
       }
+      if (!complete) throw new Error('The connection ended before the reply was saved.');
+    } finally {
+      reader.releaseLock();
     }
   },
 };

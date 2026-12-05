@@ -109,6 +109,12 @@
   background: #fafafa;
 }
 
+.chat-error {
+  margin: 0;
+  padding: 8px 24px;
+  color: #922b20;
+}
+
 .message-input {
   flex: 1;
   padding: 14px;

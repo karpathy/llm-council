@@ -2,7 +2,8 @@
 
 import json
 import os
-from datetime import datetime
+import tempfile
+from datetime import datetime, timezone
 from typing import List, Dict, Any, Optional
 from pathlib import Path
 from .config import DATA_DIR
@@ -32,15 +33,13 @@ def create_conversation(conversation_id: str) -> Dict[str, Any]:
 
     conversation = {
         "id": conversation_id,
-        "created_at": datetime.utcnow().isoformat(),
+        "created_at": datetime.now(timezone.utc).isoformat(),
         "title": "New Conversation",
         "messages": []
     }
 
     # Save to file
-    path = get_conversation_path(conversation_id)
-    with open(path, 'w') as f:
-        json.dump(conversation, f, indent=2)
+    save_conversation(conversation)
 
     return conversation
 
@@ -60,7 +59,7 @@ def get_conversation(conversation_id: str) -> Optional[Dict[str, Any]]:
     if not os.path.exists(path):
         return None
 
-    with open(path, 'r') as f:
+    with open(path, 'r', encoding='utf-8') as f:
         return json.load(f)
 
 
@@ -74,8 +73,47 @@ def save_conversation(conversation: Dict[str, Any]):
     ensure_data_dir()
 
     path = get_conversation_path(conversation['id'])
-    with open(path, 'w') as f:
-        json.dump(conversation, f, indent=2)
+    # Readers (including a refreshing tab) see either the old or the complete new turn.
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=DATA_DIR, delete=False) as f:
+        temp_path = f.name
+        try:
+            json.dump(conversation, f, indent=2, ensure_ascii=False)
+        except BaseException:
+            f.close()
+            os.unlink(temp_path)
+            raise
+    try:
+        os.replace(temp_path, path)
+    finally:
+        if os.path.exists(temp_path):
+            os.unlink(temp_path)
+
+
+class ConversationChanged(Exception):
+    pass
+
+
+def _at_position(conversation_id, previous_count):
+    conversation = get_conversation(conversation_id)
+    if conversation is None or len(conversation["messages"]) != previous_count:
+        raise ConversationChanged("The conversation changed. Reopen it before sending again.")
+    return conversation
+
+
+def begin_exchange(conversation_id, previous_count, question):
+    conversation = _at_position(conversation_id, previous_count)
+    conversation["messages"].append({"role": "user", "content": question})
+    if not previous_count:
+        conversation["title"] = question.strip()[:50]
+    save_conversation(conversation)
+
+
+def finish_exchange(conversation_id, previous_count, answer, title=None):
+    conversation = _at_position(conversation_id, previous_count + 1)
+    conversation["messages"].append({"role": "assistant", **answer})
+    if title:
+        conversation["title"] = title
+    save_conversation(conversation)
 
 
 def list_conversations() -> List[Dict[str, Any]]:
@@ -91,7 +129,7 @@ def list_conversations() -> List[Dict[str, Any]]:
     for filename in os.listdir(DATA_DIR):
         if filename.endswith('.json'):
             path = os.path.join(DATA_DIR, filename)
-            with open(path, 'r') as f:
+            with open(path, 'r', encoding='utf-8') as f:
                 data = json.load(f)
                 # Return metadata only
                 conversations.append({
